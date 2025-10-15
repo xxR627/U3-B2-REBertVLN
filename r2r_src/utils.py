@@ -3,8 +3,7 @@
 import os
 import sys
 import re
-sys.path.append('Matterport_Simulator/build/')
-import MatterSim
+from r2r_src.mp_sim_shim import ScalarLikeSim as Simulator
 import string
 import json
 import time
@@ -337,18 +336,17 @@ def angle_feature(heading, elevation):
                     dtype=np.float32)
 
 def new_simulator():
-    import MatterSim
     # Simulator image parameters
     WIDTH = 640
     HEIGHT = 480
     VFOV = 60
 
-    sim = MatterSim.Simulator()
-    sim.setRenderingEnabled(False)
+    sim = Simulator(rendering=False, batch_size=1)
     sim.setCameraResolution(WIDTH, HEIGHT)
     sim.setCameraVFOV(math.radians(VFOV))
     sim.setDiscretizedViewingAngles(True)
-    sim.init()
+    if hasattr(sim, 'initialize'):
+        sim.initialize()
 
     return sim
 
@@ -604,7 +602,8 @@ def ndtw_graphload(scan):
         pos2d = {x['image_id']: np.array(x['pose'])[[3, 7]] for x in lines}
         pos3d = {x['image_id']: np.array(x['pose'])[[3, 7, 11]] for x in lines}
 
-    graph = nx.from_numpy_matrix(matrix)
+    # networkx>=3.0 废弃 from_numpy_matrix，改用 from_numpy_array
+    graph = nx.from_numpy_array(matrix)
     graph = nx.relabel.relabel_nodes(graph, dict(enumerate(nodes)))
     nx.set_node_attributes(graph, pos2d, 'pos2d')
     nx.set_node_attributes(graph, pos3d, 'pos3d')

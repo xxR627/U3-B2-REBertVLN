@@ -3,7 +3,7 @@
 import sys
 sys.path.append('buildpy36')
 sys.path.append('Matterport_Simulator/build/')
-import MatterSim
+from r2r_src.mp_sim_shim import ScalarLikeSim as Simulator
 import csv
 import numpy as np
 import math
@@ -47,12 +47,12 @@ class EnvBatch():
             self.vfov = 60
         self.sims = []
         for i in range(batch_size):
-            sim = MatterSim.Simulator()
-            sim.setRenderingEnabled(False)
-            sim.setDiscretizedViewingAngles(True)   # Set increment/decrement to 30 degree. (otherwise by radians)
+            sim = Simulator(rendering=False, batch_size=1)
+            sim.setDiscretizedViewingAngles(True)
             sim.setCameraResolution(self.image_w, self.image_h)
             sim.setCameraVFOV(math.radians(self.vfov))
-            sim.init()
+            if hasattr(sim, 'initialize'):
+                sim.initialize()
             self.sims.append(sim)
 
     def _make_id(self, scanId, viewpointId):
@@ -72,6 +72,8 @@ class EnvBatch():
         feature_states = []
         for i, sim in enumerate(self.sims):
             state = sim.getState()
+            if isinstance(state, (list, tuple)):
+                state = state[0]
 
             long_id = self._make_id(state.scanId, state.location.viewpointId)
             if self.features:

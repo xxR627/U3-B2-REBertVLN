@@ -1,11 +1,18 @@
 # Recurrent VLN-BERT, 2020, by Yicong.Hong@anu.edu.au
 
-from transformers.pytorch_transformers import (BertConfig, BertTokenizer)
+from transformers import BertConfig, BertTokenizer
+from pathlib import Path
 
+#OSCAR_MODEL_DIR = Path("/home/henry/work/vln/Recurrent-VLN-BERT/pretrained/oscar/base-no-labels/ep_67_588997")
+# ↑ 注意：解压后的OSCAR通常有个 ep_XX_XXXXX 子目录，里面才是 config.json / vocab.txt / pytorch_model.bin
+#   如果你的zip解出来不是这个名字，就用你实际的那一层目录
+
+PREVALENT_BIN = "/home/henry/work/vln/Recurrent-VLN-BERT/pretrained/prevalent/pytorch_model.bin"
+# ↑ 就是你从Google Drive下载的那个文件（一个bin即可
 def get_tokenizer(args):
     if args.vlnbert == 'oscar':
         tokenizer_class = BertTokenizer
-        model_name_or_path = 'Oscar/pretrained_models/base-no-labels/ep_67_588997'
+        model_name_or_path = 'bert-base-uncased'
         tokenizer = tokenizer_class.from_pretrained(model_name_or_path, do_lower_case=True)
     elif args.vlnbert == 'prevalent':
         tokenizer_class = BertTokenizer
@@ -33,7 +40,7 @@ def get_vlnbert_models(args, config=None):
     elif args.vlnbert == 'prevalent':
         from vlnbert.vlnbert_PREVALENT import VLNBert
         model_class = VLNBert
-        model_name_or_path = 'Prevalent/pretrained_model/pytorch_model.bin'
+        model_name_or_path = PREVALENT_BIN
         vis_config = config_class.from_pretrained('bert-base-uncased')
         vis_config.img_feature_dim = 2176
         vis_config.img_feature_type = ""

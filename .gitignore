@@ -24,3 +24,7 @@ snap/*
 
 logs/*
 !logs/.gitkeep
+
+pretrained/
+Matterport3DSimulator/
+results/
