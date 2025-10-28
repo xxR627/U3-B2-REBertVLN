@@ -18,6 +18,12 @@ import torch.nn.functional as F
 # Configure global args used across original codebase (vlnbert, env, utils)
 # -----------------------------------------------------------------------------
 ROOT = os.path.dirname(os.path.abspath(__file__))
+SIM_BUILD_DIR = os.path.join(ROOT, "Matterport3DSimulator", "build")
+if SIM_BUILD_DIR not in sys.path:
+    sys.path.append(SIM_BUILD_DIR)
+ld_library_path = os.environ.get("LD_LIBRARY_PATH", "")
+if SIM_BUILD_DIR not in ld_library_path.split(":"):
+    os.environ["LD_LIBRARY_PATH"] = SIM_BUILD_DIR + (":" + ld_library_path if ld_library_path else "")
 R2R_SRC_DIR = os.path.join(ROOT, "r2r_src")
 if R2R_SRC_DIR not in sys.path:
     sys.path.append(R2R_SRC_DIR)
@@ -148,6 +154,7 @@ class VLNModelWrapper:
         self.model.to(DEVICE)
         self.model.eval()
         self._load_checkpoint(checkpoint_path)
+        self._debug_prints = 0
 
     def _load_checkpoint(self, ckpt_path: str) -> None:
         state = torch.load(ckpt_path, map_location=DEVICE)
@@ -232,6 +239,14 @@ class VLNModelWrapper:
         motion_logits = logit[:stop_idx]
         merged = torch.cat((stop_logit.unsqueeze(0), motion_logits), dim=0)
         logits_np = merged.detach().cpu().numpy()
+
+        if os.getenv("VLN_DEBUG") and self._debug_prints < 6:
+            probs = F.softmax(torch.from_numpy(logits_np), dim=0).numpy()
+            print(
+                f"[debug] step={state.step} candidates={len(candidates)} stop_idx={stop_idx}"
+                f" logits={logits_np[:min(5, len(logits_np))]} probs={probs[:min(5, len(probs))]}"
+            )
+            self._debug_prints += 1
 
         state.language_features = language_features.detach()
         state.h_t = h_t_new.detach()
@@ -369,7 +384,14 @@ class SingleTrajectoryEnv:
         if idx >= len(base.candidates):
             raise IndexError("Invalid action index")
         cand = base.candidates[idx]
-        step_length = self.distances[base.scan][base.viewpoint][cand["viewpointId"]]
+        step_length = float(self.distances[base.scan][base.viewpoint][cand["viewpointId"]])
+        if os.getenv("VLN_DEBUG") and base.step < 3:
+            cand_dist = cand.get("distance")
+            cand_dist_str = f"{cand_dist:.3f}" if isinstance(cand_dist, (int, float)) else "None"
+            print(
+                f"[debug-step] step={base.step} action={action} cur={base.viewpoint} -> {cand['viewpointId']}"
+                f" length={step_length:.3f} cand_distance={cand_dist_str}"
+            )
         next_path = list(base.path)
         next_path.append((cand["viewpointId"], cand["heading"], cand["elevation"]))
         item = base.item
@@ -399,15 +421,34 @@ class SingleTrajectoryEnv:
         }
         return next_state, meta
 
-    def evaluate_path(self, state: NavigatorState) -> Dict[str, float]:
+    def evaluate_path(
+        self,
+        state: NavigatorState,
+        trajectory: Optional[List[Tuple[str, float, float]]] = None,
+        record: bool = True,
+    ) -> Dict[str, float]:
+        """Score a trajectory and optionally log it.
+
+        Args:
+            state: final navigation state (used for stop distance / InstrID).
+            trajectory: optional path [(vp, heading, elevation) ...]; if None uses state's path.
+            record: when False, metrics/predictions won't be stored.
+        """
+
         if state is None:
             return {}
-        traj = state.path if state.path else [(state.viewpoint, state.heading, state.elevation)]
+
+        if trajectory is None:
+            if state.path:
+                trajectory = state.path
+            else:
+                trajectory = [(state.viewpoint, state.heading, state.elevation)]
+
         instr_id = state.instr_id
         stop_distance = state.distance
         from collections import defaultdict
         self.evaluator.scores = defaultdict(list)
-        self.evaluator._score_item(instr_id, traj)
+        self.evaluator._score_item(instr_id, trajectory)
         scores = self.evaluator.scores
         nav_error = float(np.average(scores["nav_errors"]))
         oracle_error = float(np.average(scores["oracle_errors"]))
@@ -431,8 +472,9 @@ class SingleTrajectoryEnv:
             "osr": osr,
             "stop_distance": stop_distance,
         }
-        self.metrics.append(summary)
-        self.predictions.append({"instr_id": instr_id, "trajectory": traj})
+        if record:
+            self.metrics.append(summary)
+            self.predictions.append({"instr_id": instr_id, "trajectory": trajectory})
         return summary
 
     def path_length(self, entries: Sequence[Dict[str, float]]) -> float:

@@ -81,3 +81,16 @@ If you use or discuss our Recurrent VLN-BERT, please cite our paper:
     pages     = {1643-1653}
 }
 ```
+
+## Stop Tuner 使用方法
+运行推理阈值调参脚本：
+```bash
+python tools/stop_tuner.py --infer inference.py
+```
+默认跳过已有的 CSV/JSONL 输出，若需重跑加上 `--force`：
+```bash
+python tools/stop_tuner.py --infer inference.py --force
+```
+脚本依次跑 seen 基线与三组智能停阈值（D/E/F），复用最优阈值再评估 unseen，并汇总到 `results/stop_tuner_summary_<date>.csv`。合格线为：
+- seen：`SR ≥ baseline + 0.02`、`SPL ≥ baseline - 0.01`、`heuristic:* ∈ [0.20, 0.50]`、`median(stop_distance) ≤ 3.5`
+- unseen（在 seen 通过后评估）：`SR ≥ baseline + 0.01`、`SPL ≥ baseline - 0.01`、`median(stop_distance) ≤ 3.5`
