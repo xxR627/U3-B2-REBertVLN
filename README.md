@@ -8,6 +8,24 @@ Code of the **CVPR 2021 Oral** paper:<br>
 
 "*Neo : Are you saying I have to choose whether Trinity lives or dies? The Oracle : No, you've already made the choice. Now you have to understand it.*" --- [The Matrix Reloaded (2003)](https://www.imdb.com/title/tt0234215/).
 
+## Trajectory-Level Auditing Results (U3-B2 / S++)
+
+We extended this repo with the **U3-B2** trajectory reranker plus the **S++** (CVaR + conformal) guard to get a publishable “safety audit + budget control” story. Everything is reproducible via `scripts/run_baselines.sh`, `scripts/run_b2.sh`, and `scripts/run_conf_{calibrate,apply}.sh`. Highlights on **R2R val_unseen (200 episodes, 3 seeds)**:
+
+| Method | SR | SPL | NE | Runtime× | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Beam baseline | 0.605 | 0.587 | 3.713 | 1.00× | No rerank |
+| **U3-B2** | **0.620** | **0.600** | **3.640** | 1.24× | +1.5 pp SR, +1.35 pp SPL |
+| **S++ (CVaR+CP)** | 0.605 | 0.585 | 3.699 | ≤1.35× | Bad flips controlled at α=0.10 |
+
+Supporting figures (auto-generated under `results/report/`):
+
+![Entropy drop statistics](results/report/fig_entropy.png)
+![Δp distribution](results/report/fig_delta_p.png)
+![Runtime budget comparison](results/report/fig_runtime.png)
+
+These plots and tables are ready for your GitHub README as well as paper use (see `results/report/main_table.{md,csv,tex}` and `results/report/cases.md` for qualitative flip cards).
+
 ## Prerequisites
 
 ### Installation
