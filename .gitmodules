@@ -1,0 +1,6 @@
+[submodule "external/SkillNav"]
+	path = external/SkillNav
+	url = https://github.com/HLR/SkillNav
+[submodule "external/DUET"]
+	path = external/DUET
+	url = https://github.com/cshizhe/VLN-DUET

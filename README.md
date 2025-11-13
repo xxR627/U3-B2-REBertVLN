@@ -26,6 +26,125 @@ Supporting figures (auto-generated under `results/report/`):
 
 These plots and tables are ready for your GitHub README as well as paper use (see `results/report/main_table.{md,csv,tex}` and `results/report/cases.md` for qualitative flip cards).
 
+## Test-Time Rerank + S++ Workflow (DUET / ReBERT)
+
+All reliability experiments now run through one pipeline that emits JSONL dumps plus Markdown-ready tables.  
+Every log line already contains a unified `spp_score` (a monotone proxy of the CVaR margin), so all tuning scripts “just work” across DUET and ReBERT.
+
+### 0. Environment bootstrap
+
+```bash
+cd /home/henry/work/vln/Recurrent-VLN-BERT
+source ~/vln/bin/activate
+source ~/quick_setup.sh        # optional proxy/env helper
+export PYTHONPATH="$PWD:$PWD/Matterport3DSimulator/build"
+export LD_LIBRARY_PATH="$PWD/Matterport3DSimulator/build:$LD_LIBRARY_PATH"
+python - <<'PY'
+import adapters
+print("OK_adapters_from", adapters.__file__)
+PY
+```
+
+### 1. Run val_seen without S++
+
+```bash
+python scripts/run_duet_rerank.py \
+  --split val_seen \
+  --beam 1 \
+  --max_steps 35 \
+  --num_episodes 0 \
+  --seed 0 \
+  --duet_builder external.DUET_adapter.build:build_duet \
+  --duet_ckpt "$PWD/external/DUET_datasets/trained_models/best_val_unseen" \
+  --device cuda \
+  --builder_kwargs '{"root_dir":"external/DUET_datasets","split":"val_seen","warm_cache":0}' \
+  --rerank_cfg configs/rerank_duet_mid.json \
+  --dump_path results/duet_rerank_val_seen_mid.jsonl
+```
+
+`configs/rerank_duet_mid.json` is a “mid-aggressive” U3-B2 config (entropy/Δp gates relaxed enough to guarantee flip coverage).  
+For ReBERT runs, swap in the corresponding runner/config but keep the same dump/tune/apply pattern.
+
+### 2. Tune S++ thresholds (`tools/tune_spp_threshold.py`)
+
+```bash
+for A in 0.05 0.10 0.15 0.20; do
+  python tools/tune_spp_threshold.py \
+    --dump results/duet_rerank_val_seen_mid.jsonl \
+    --alpha $A \
+    --backbone duet \
+    --score-field spp_score \
+    --out results/conf_duet_alpha${A/./}0_mid.json \
+    --strict-alpha \
+    --curve-out results/conf_duet_alpha${A/./}0_mid_curve.json;
+done
+```
+
+The tuner automatically falls back through `spp_score → score_margin → cvar_margin`, reports the best SR point with `bad_flip_rate ≤ α`, and (with `--strict-alpha`) saves the entire SR vs bad-rate sweep for plotting / paper figures.
+
+### 3. Apply S++ on val_unseen
+
+```bash
+for A in 0.05 0.10 0.15 0.20; do
+  python scripts/run_duet_rerank.py \
+    --split val_unseen \
+    --beam 1 \
+    --max_steps 35 \
+    --num_episodes 0 \
+    --seed 0 \
+    --duet_builder external.DUET_adapter.build:build_duet \
+    --duet_ckpt "$PWD/external/DUET_datasets/trained_models/best_val_unseen" \
+    --device cuda \
+    --builder_kwargs '{"root_dir":"external/DUET_datasets","split":"val_unseen","warm_cache":0}' \
+    --rerank_cfg configs/rerank_duet_mid.json \
+    --use_conformal 1 \
+    --conf_alpha $A \
+    --conf_table results/conf_duet_alpha${A/./}0_mid.json \
+    --dump_path results/duet_rerank_val_unseen_spp_mid_a${A/./}0.jsonl;
+done
+```
+
+### 4. Aggregate + publish metrics
+
+*Single run*:  
+```bash
+python tools/report_main.py --aggregate \
+  --dumps results/duet_rerank_val_unseen_spp_mid_a010.jsonl \
+  --conf results/conf_duet_alpha010_mid.json \
+  --to-md results/duet_val_unseen_a010.md
+```
+
+*α sweep summary table*:  
+```bash
+python tools/summarize_spp_runs.py \
+  --baseline results/duet_rerank_val_unseen_mid.jsonl \
+  --spp-runs results/duet_rerank_val_unseen_spp_mid_a010.jsonl \
+               results/duet_rerank_val_unseen_spp_mid_a015.jsonl \
+               results/duet_rerank_val_unseen_spp_mid_a020.jsonl \
+  --conf results/conf_duet_alpha010_mid.json \
+         results/conf_duet_alpha015_mid.json \
+         results/conf_duet_alpha020_mid.json \
+  --out results/duet_spp_summary.md
+```
+
+`tools/report_main.py` (JSONL mode) now prints baseline/spp SR, NE, SPL, OSR, flip coverage, bad flip rate, runtime statistics **and** produces Markdown with `--to-md`.
+
+### 5. Diagnose seen→unseen drift
+
+Use the offline simulator to check how each `q` behaves on val_unseen without re-running expensive decoding:
+
+```bash
+python tools/diagnose_unseen_risk.py \
+  --dump results/duet_rerank_val_unseen_mid.jsonl \
+  --backbone duet \
+  --score-field spp_score \
+  --confs results/conf_duet_alpha010_mid.json results/conf_duet_alpha015_mid.json \
+  --to-md results/duet_diag.md \
+  --out results/duet_diag.json
+```
+
+This script replays every flip candidate using the stored `spp_score` and reports SR, ΔSR, bad flip rate, coverage, plus how much α is violated on unseen—perfect for “distribution shift” plots in the paper.
+
 ## Prerequisites
 
 ### Installation
