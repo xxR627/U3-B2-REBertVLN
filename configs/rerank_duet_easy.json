@@ -1,0 +1,15 @@
+{
+  "pano_azim": 6,
+  "pano_fuse": "logits",
+  "w1": 0.65,
+  "w2": 0.20,
+  "w3": 0.15,
+  "tau_h": 0.0,
+  "tau_p": 0.0,
+  "require_hd": true,
+  "require_dp": true,
+  "eps": 0.0,
+  "scale_from_beam": true,
+  "use_Hnorm": false,
+  "dump_path": ""
+}

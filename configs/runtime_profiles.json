@@ -1,0 +1,8 @@
+{
+  "ReBERT Beam (baseline)": "results/runtime_profiles/rebert_baseline.json",
+  "ReBERT + U3-B2": "results/runtime_profiles/rebert_u3b2.json",
+  "ReBERT + U3-B2 + S++": "results/runtime_profiles/rebert_spp.json",
+  "DUET Baseline": "results/runtime_profiles/duet_baseline.json",
+  "DUET + U3-B2 (wide)": "results/runtime_profiles/duet_u3b2.json",
+  "DUET + U3-B2 + S++ (α=0.10)": "results/runtime_profiles/duet_spp.json"
+}

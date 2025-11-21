@@ -1,0 +1,47 @@
+{
+  "rebert": {
+    "title": "ReBERT on R2R (val_unseen, seed 0)",
+    "out": "results/rebert_sota_table",
+    "columns": ["SR", "SPL", "NE", "OSR", "RuntimeX", "BadFlipRate", "FlipAcceptPct", "Notes"],
+    "entries": [
+      {
+        "name": "ReBERT Beam (baseline)",
+        "dump": "results/baseline_unseen_s0.jsonl",
+        "notes": "seed-0 beam baseline (SR≈0.605)"
+      },
+      {
+        "name": "ReBERT + U3-B2",
+        "dump": "results/rerank_unseen_B2_loose_s0_annot.jsonl",
+        "notes": "U3-B2 pano override (SR≈0.620)"
+      },
+      {
+        "name": "ReBERT + U3-B2 + S++",
+        "dump": "results/rebert_unseen_spp_a020.jsonl",
+        "notes": "S++ gate (α≈0.20)"
+      }
+    ]
+  },
+  "duet": {
+    "title": "DUET Map Backbone (val_unseen)",
+    "out": "results/duet_sota_table",
+    "columns": ["SR", "SPL", "NE", "OSR", "RuntimeX", "BadFlipRate", "FlipAcceptPct", "Notes"],
+    "entries": [
+      {
+        "name": "DUET Baseline",
+        "dump": "results/duet_rerank_val_unseen_wide.jsonl",
+        "notes": "wide decode, no overrides"
+      },
+      {
+        "name": "DUET + U3-B2 (wide)",
+        "dump": "results/duet_rerank_val_unseen_wide_nospp.jsonl",
+        "notes": "wide gates, no S++"
+      },
+      {
+        "name": "DUET + U3-B2 + S++ (α=0.10)",
+        "dump": "results/duet_rerank_val_unseen_spp_wide_a010.jsonl",
+        "conf": "results/conf_duet_alpha010_wide.json",
+        "notes": "bad_flip ≤ 0.10"
+      }
+    ]
+  }
+}

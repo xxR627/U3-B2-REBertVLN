@@ -843,6 +843,13 @@ def rerank_with_pano(
     candidates: List[Hypothesis],
     cfg: Dict[str, Any],
 ) -> Tuple[Hypothesis, Dict[str, Any], List[Dict[str, Any]]]:
+    conformal_cfg = cfg.get("conformal") or {}
+    conf_enabled = bool(conformal_cfg.get("enabled"))
+    conf_mode = str(conformal_cfg.get("mode", "calibrate"))
+    conf_metric = str(conformal_cfg.get("metric", "cvar_margin"))
+    conf_alpha = float(conformal_cfg.get("alpha", 0.0) or 0.0)
+    conf_threshold = conformal_cfg.get("threshold")
+    conf_buffer = conformal_cfg.get("buffer")
     beam_scores = [cand.score for cand in candidates]
     if not beam_scores:
         return candidates[0], {}, []
@@ -946,6 +953,7 @@ def rerank_with_pano(
 
     elapsed_ms = (time.perf_counter() - start_time) * 1000.0
     scored_sorted = sorted(scored, key=lambda x: x["S_final"], reverse=True)
+    baseline_idx = 0
     if not scored_sorted or np.isneginf(scored_sorted[0]["S_final"]):
         fallback = candidates[0]
         rerank_info = {
@@ -965,6 +973,15 @@ def rerank_with_pano(
             "rerank_scale_C": scale_C,
             "rerank_flip": 0,
             "rerank_time_ms": elapsed_ms,
+            "flip_attempted": 0,
+            "cvar_margin": 0.0,
+            "score_margin": 0.0,
+            "spp_score": 0.0,
+            "conf_threshold": float(conf_threshold or 0.0),
+            "conf_alpha": conf_alpha,
+            "conf_mode": conf_mode,
+            "conf_metric": conf_metric,
+            "conf_pass": 1,
         }
         return fallback, rerank_info, scored
 
@@ -979,6 +996,38 @@ def rerank_with_pano(
     for entry in scored:
         entry["chosen"] = int(entry["idx"] == chosen_idx)
     chosen_hyp = candidates[chosen_idx]
+    entries_by_idx = {int(entry["idx"]): entry for entry in scored}
+
+    runner_up_score = chosen["S_final"]
+    if len(scored_sorted) > 1:
+        for alt in scored_sorted:
+            if int(alt["idx"]) != chosen_idx:
+                runner_up_score = alt["S_final"]
+                break
+        else:
+            runner_up_score = scored_sorted[1]["S_final"]
+    raw_margin = float(chosen["S_final"] - runner_up_score)
+    flip_attempted = int(chosen_idx != baseline_idx)
+    if (
+        conf_enabled
+        and conf_mode == "calibrate"
+        and flip_attempted
+        and isinstance(conf_buffer, list)
+        and math.isfinite(raw_margin)
+    ):
+        conf_buffer.append(raw_margin)
+
+    conf_pass = True
+    if conf_enabled and conf_mode == "apply" and flip_attempted:
+        if conf_threshold is None:
+            raise ValueError("Conformal threshold missing in apply mode; run calibration first.")
+        if raw_margin < float(conf_threshold):
+            conf_pass = False
+            chosen_idx = baseline_idx
+            chosen = entries_by_idx.get(baseline_idx, chosen)
+            for entry in scored:
+                entry["chosen"] = int(entry["idx"] == chosen_idx)
+            chosen_hyp = candidates[chosen_idx]
 
     rerank_info = {
         "rerank_used": 1,
@@ -995,8 +1044,17 @@ def rerank_with_pano(
         "rerank_beam_score_mean": mean,
         "rerank_beam_score_std": std,
         "rerank_scale_C": scale_C,
-        "rerank_flip": int(chosen_idx != 0),
+        "rerank_flip": int(chosen_idx != baseline_idx),
         "rerank_time_ms": elapsed_ms,
+        "flip_attempted": flip_attempted,
+        "cvar_margin": raw_margin,
+        "score_margin": raw_margin,
+        "spp_score": raw_margin,
+        "conf_threshold": float(conf_threshold or 0.0),
+        "conf_alpha": conf_alpha,
+        "conf_mode": conf_mode,
+        "conf_metric": conf_metric,
+        "conf_pass": int(conf_pass),
     }
     return chosen_hyp, rerank_info, scored
 def should_stop(
@@ -2130,6 +2188,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--rerank_tau_h", type=float, default=0.15, help="Threshold for normalized entropy drop")
     parser.add_argument("--rerank_tau_p", type=float, default=0.1, help="Threshold for top1 probability increase")
     parser.add_argument("--rerank_min_pano_top1", type=float, default=0.0, help="Minimum pano top-1 probability required when --rerank_req_dp is set")
+    add_bool(parser, "--use_conformal", default=False, help="Enable conformal guard on rerank flips")
+    parser.add_argument("--conf_mode", choices=["calibrate", "apply"], default="calibrate", help="Conformal mode (calibrate/apply)")
+    parser.add_argument("--conf_metric", choices=["cvar_margin"], default="cvar_margin", help="Metric stored for conformal guard")
+    parser.add_argument("--conf_alpha", type=float, default=0.10, help="Target alpha when calibrating conformal guard")
+    parser.add_argument("--conf_path", type=str, default="", help="Path to write/read conformal guard JSON")
     parser.add_argument("--w1", type=float, default=1.0)
     parser.add_argument("--w2", type=float, default=0.2)
     parser.add_argument("--w3", type=float, default=0.3)
@@ -2244,6 +2307,39 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     globals()["_ARGS_DELIB_EPS"] = float(args.delib_eps)
     globals()["_ARGS_ALPHA"] = float(args.alpha)
 
+    conformal_cfg = {
+        "enabled": bool(args.use_conformal),
+        "mode": str(args.conf_mode),
+        "metric": str(args.conf_metric),
+        "alpha": float(args.conf_alpha),
+        "path": args.conf_path.strip(),
+        "threshold": None,
+        "buffer": [],
+    }
+    if conformal_cfg["enabled"]:
+        if not conformal_cfg["path"]:
+            raise ValueError("When --use_conformal is enabled, --conf_path must be provided")
+        if not bool(args.use_traj_rerank):
+            logger.warning("--use_conformal ignored because --use_traj_rerank is disabled.")
+            conformal_cfg["enabled"] = False
+        elif conformal_cfg["mode"] == "apply":
+            if not os.path.exists(conformal_cfg["path"]):
+                raise ValueError(f"Conformal config not found: {conformal_cfg['path']}")
+            with open(conformal_cfg["path"], "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            threshold_val = payload.get("threshold")
+            if threshold_val is None:
+                raise ValueError(f"Conformal config missing threshold: {conformal_cfg['path']}")
+            conformal_cfg["threshold"] = float(threshold_val)
+            if "alpha" in payload:
+                conformal_cfg["alpha"] = float(payload["alpha"])
+            if payload.get("metric") and payload["metric"] != conformal_cfg["metric"]:
+                logger.warning(
+                    "Conformal metric mismatch (expected %s, file %s)",
+                    conformal_cfg["metric"],
+                    payload.get("metric"),
+                )
+
     rerank_enabled = bool(args.use_traj_rerank)
     rerank_dump_path = args.rerank_dump.strip()
     if rerank_enabled and not rerank_dump_path:
@@ -2269,6 +2365,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "tau_h": float(args.rerank_tau_h),
         "tau_p": float(args.rerank_tau_p),
         "min_pano_top1": float(args.rerank_min_pano_top1),
+        "conformal": conformal_cfg,
     }
     if rerank_dump_path:
         os.makedirs(os.path.dirname(rerank_dump_path), exist_ok=True)
@@ -2479,6 +2576,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 "rerank_time_ms",
             ):
                 row[key] = hypothesis.aux.get(key, 0)
+            row["flip_attempted"] = int(hypothesis.aux.get("flip_attempted", row.get("rerank_flip", 0)))
+            row["cvar_margin"] = float(hypothesis.aux.get("cvar_margin", 0.0))
+            row["conf_threshold"] = float(hypothesis.aux.get("conf_threshold", 0.0))
+            row["conf_alpha"] = float(hypothesis.aux.get("conf_alpha", 0.0))
+            row["conf_mode"] = hypothesis.aux.get("conf_mode", "")
+            row["conf_metric"] = hypothesis.aux.get("conf_metric", "")
+            row["conf_pass"] = int(hypothesis.aux.get("conf_pass", 1))
         if os.getenv("VLN_DEBUG") and episode_idx < 3:
             print(
                 f"[summary-debug] instr={row['instr_id']} len_before={path_before:.3f}"
@@ -2529,6 +2633,34 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         base_dir = os.path.dirname(csv_path)
         if base_dir and not os.path.exists(base_dir):
             os.makedirs(base_dir, exist_ok=True)
+
+    if conformal_cfg["enabled"] and conformal_cfg["mode"] == "calibrate":
+        margins = conformal_cfg.get("buffer", [])
+        conf_path = conformal_cfg.get("path")
+        if conf_path:
+            os.makedirs(os.path.dirname(conf_path) or ".", exist_ok=True)
+            if margins:
+                thresh = float(np.quantile(margins, max(0.0, min(1.0, 1.0 - conformal_cfg["alpha"]))))
+                if not math.isfinite(thresh):
+                    thresh = 0.0
+            else:
+                thresh = 0.0
+            payload = {
+                "metric": conformal_cfg["metric"],
+                "alpha": conformal_cfg["alpha"],
+                "threshold": thresh,
+                "n_flips": len(margins),
+            }
+            with open(conf_path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2, sort_keys=True)
+            logger.info(
+                "[conformal] wrote calibration to %s: threshold=%.6f, flips=%d",
+                conf_path,
+                thresh,
+                len(margins),
+            )
+        else:
+            logger.warning("[conformal] Calibration enabled but no --conf_path provided; skipping writeout.")
 
     _log_results(rows, csv_path)
     _print_markdown(rows)
@@ -2648,6 +2780,13 @@ def _log_results(rows: List[Dict[str, Any]], csv_path: str) -> None:
             "rerank_scale_C",
             "rerank_flip",
             "rerank_time_ms",
+            "flip_attempted",
+            "cvar_margin",
+            "conf_threshold",
+            "conf_alpha",
+            "conf_mode",
+            "conf_metric",
+            "conf_pass",
         ])
     with open(csv_path, "w", newline="") as handle:
         writer = csv.DictWriter(

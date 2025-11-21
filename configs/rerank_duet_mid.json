@@ -1,0 +1,17 @@
+{
+  "pano_azim": 8,
+  "pano_fuse": "logits",
+  "w1": 0.55,
+  "w2": 0.25,
+  "w3": 0.20,
+  "tau_h": 0.01,
+  "tau_p": 0.008,
+  "require_hd": false,
+  "require_dp": false,
+  "min_pano_top1": 0.10,
+  "worst_mode": "entropy_stopmix",
+  "worst_mu": 0.10,
+  "eps": 0.005,
+  "scale_from_beam": true,
+  "use_Hnorm": false
+}
