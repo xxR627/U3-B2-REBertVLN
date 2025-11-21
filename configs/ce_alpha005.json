@@ -1,0 +1,15 @@
+{
+  "threshold": Infinity,
+  "alpha": 0.05,
+  "score_field": "spp_score",
+  "score_field_resolved": "spp_score",
+  "backbone": "ce",
+  "baseline_sr": 0.35,
+  "sr_no_spp": 0.39,
+  "sr_with_spp": 0.35,
+  "accepted_flips": 0,
+  "total_flip_candidates": 100,
+  "bad_flips": 0,
+  "bad_flip_rate": 0.0,
+  "min_accepted": 10
+}

@@ -1,0 +1,15 @@
+{
+  "threshold": -5.3566391219752045,
+  "alpha": 0.2,
+  "score_field": "spp_score",
+  "score_field_resolved": "spp_score",
+  "backbone": "ce",
+  "baseline_sr": 0.35,
+  "sr_no_spp": 0.52,
+  "sr_with_spp": 0.39,
+  "accepted_flips": 26,
+  "total_flip_candidates": 100,
+  "bad_flips": 5,
+  "bad_flip_rate": 0.19230769230769232,
+  "min_accepted": 10
+}

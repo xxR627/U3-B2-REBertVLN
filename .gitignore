@@ -28,3 +28,12 @@ logs/*
 pretrained/
 Matterport3DSimulator/
 results/
+
+# Local data/artifacts
+external/DUET_datasets/
+external/SkillNav/
+external/Recurrent-VLN-BERT/
+logs_download/
+precompute_features/
+scan_ids_part_*/
+config/*.json
