@@ -20,6 +20,7 @@ required = [
     "age_h_llm",
     "age_s_clip",
     "clip_backend",
+    "clip_input_available",
     "clip_score_calls",
     "clip_cache_hit_img",
     "clip_cache_hit_txt",
@@ -40,9 +41,12 @@ if missing:
 age_used = sum(float(r.get("age_used", 0) or 0) for r in rows)
 avg_calls = sum(float(r.get("clip_score_calls", 0) or 0) for r in rows) / len(rows)
 avg_age = sum(float(r.get("age_value", 0) or 0) for r in rows) / len(rows)
+visual_inputs = sum(float(r.get("clip_input_available", 0) or 0) for r in rows)
 
 print(f"[age_check] file={path}")
 print(f"[age_check] episodes={len(rows)} age_used={age_used:.1f}")
 print(f"[age_check] avg_age={avg_age:.4f} avg_clip_score_calls={avg_calls:.3f}")
 print(f"[age_check] clip_backend={rows[0].get('clip_backend','')}")
+if visual_inputs == 0:
+    print("[age_check] warning: no RGB panorama inputs were supplied; visual scores are not evidence of CLIP grounding")
 PY

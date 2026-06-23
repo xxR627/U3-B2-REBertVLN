@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from inference import Hypothesis, _apply_age_trigger
+from inference import Hypothesis, _apply_age_trigger, rerank_with_pano
 
 
 class StubClipBackend:
@@ -105,3 +105,53 @@ def test_age_selects_highest_risk_step_and_runs_clip():
     assert cand.aux["age_used"] == 1
     assert cand.aux["age_tstar"] == 1
     assert cand.aux["_age_need_probe"] == 1
+
+
+def test_reranker_probes_the_age_selected_step(monkeypatch):
+    cand = _candidate([0.1, 0.9, 0.2], [0.3, 0.1, 0.4])
+    seen_steps = []
+
+    def fake_probe(_model, _env, record, _cfg):
+        seen_steps.append(record["step_index"])
+        return {
+            "H_before": record["entropy"],
+            "entropy": 0.2,
+            "delta_progress": 0.0,
+            "p_top1": 0.5,
+            "stop_prob": 0.0,
+            "pano_nan": 0,
+            "sum_fused": 1.0,
+            "pano_valid_ids": [],
+            "base_ids": [],
+            "id_intersection_ratio": 1.0,
+            "per_view_num_cands": [],
+            "p_top1_base": 0.4,
+            "p_top1_pano": 0.5,
+            "num_actions": 2,
+        }
+
+    monkeypatch.setattr("inference._pano_probe_at_step", fake_probe)
+    rerank_with_pano(
+        None,
+        None,
+        [cand],
+        {
+            "age": {
+                "enabled": True,
+                "entropy_src": "action",
+                "norm": "minmax",
+                "w_int": 1.0,
+                "w_ext": 1.0,
+                "tau_h": 0.05,
+                "tau_p": 0.05,
+                "clip_backend": StubClipBackend(),
+            },
+            "llm": {"adapter": None},
+            "w1": 1.0,
+            "w2": 0.0,
+            "w3": 0.0,
+            "pano_azim": 1,
+            "pano_fuse": "logits",
+        },
+    )
+    assert seen_steps == [1]

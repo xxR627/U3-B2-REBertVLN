@@ -35,7 +35,6 @@ COMMON_ARGS=(
   --age_clip_topk 2
   --age_clip_views 8
   --age_device cpu
-  --bert_tokenizer_dir external/BEVBert/bert_config/bert-base-uncased
 )
 
 for seed in 0 1 2; do

@@ -4,6 +4,7 @@ Lightweight CLIP/SigLIP similarity backend with deterministic fallbacks.
 from __future__ import annotations
 
 import functools
+import hashlib
 import logging
 import os
 from collections import OrderedDict
@@ -98,7 +99,9 @@ class DummySimilarityBackend(BaseSimilarityBackend):
         return [self._embed_image(idx, img) for idx, img in enumerate(images)]
 
     def _embed_text(self, text: str) -> np.ndarray:
-        seed = hash(text) % (2**31 - 1)
+        # Do not use Python's process-randomised hash for experiment inputs.
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        seed = int.from_bytes(digest[:8], "big") % (2**31 - 1)
         rng = np.random.RandomState(seed)
         vec = rng.normal(size=512).astype(np.float32)
         return vec

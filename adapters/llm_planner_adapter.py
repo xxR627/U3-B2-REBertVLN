@@ -9,6 +9,7 @@ falls back to a deterministic dummy that yields reproducible logits.
 from __future__ import annotations
 
 import logging
+import hashlib
 import math
 import os
 from dataclasses import dataclass
@@ -59,7 +60,10 @@ class _DummyLLM:
     phrases: Optional[List[str]] = None
 
     def infer(self, prompt: str, topk: int, temperature: float) -> Tuple[str, np.ndarray]:
-        key = hash(prompt) % (2**31 - 1)
+        # Python salts ``hash(str)`` per process, which made the advertised
+        # deterministic fallback change between otherwise identical runs.
+        digest = hashlib.sha256(prompt.encode("utf-8")).digest()
+        key = int.from_bytes(digest[:8], "big") % (2**31 - 1)
         logits = _hash_logits(key, self.vocab_size)
         probs = _softmax(logits, temperature=temperature)
         if self.phrases:
