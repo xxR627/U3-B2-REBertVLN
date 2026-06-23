@@ -63,6 +63,170 @@ def _entropy(probs: Sequence[float]) -> float:
     return float(-np.sum(arr * np.log(arr)))
 
 
+def _normalise_age_values(values: Sequence[float], mode: str) -> List[float]:
+    """Normalise AGE entropy values without turning a flat series into noise."""
+    clean = [float(value) if math.isfinite(float(value)) else 0.0 for value in values]
+    if not clean:
+        return []
+    if mode == "none":
+        return clean
+    low, high = min(clean), max(clean)
+    if high - low <= 1e-12:
+        return [0.0] * len(clean)
+    return [(value - low) / (high - low) for value in clean]
+
+
+def _age_prompt(record: Dict[str, Any]) -> str:
+    """Build a small, dependency-free planning prompt from a decoder record."""
+    state = record.get("state")
+    item = getattr(state, "item", None)
+    instruction = ""
+    if isinstance(item, dict):
+        instructions = item.get("instructions", item.get("instruction", ""))
+        if isinstance(instructions, (list, tuple)):
+            instruction = str(instructions[0]) if instructions else ""
+        else:
+            instruction = str(instructions or "")
+    viewpoint = getattr(state, "viewpoint", "unknown")
+    candidates = ", ".join(map(str, record.get("candidate_ids", [])[:8])) or "unknown"
+    return (
+        f"Instruction: {instruction}\nViewpoint: {viewpoint}\n"
+        f"Candidate actions: {candidates}\nPlan the next move."
+    )
+
+
+def _apply_age_trigger(
+    candidates: Sequence[Hypothesis],
+    llm_cfg: Optional[Dict[str, Any]],
+    age_cfg: Optional[Dict[str, Any]],
+) -> None:
+    """Annotate candidate trajectories with an AGE-selected probe step.
+
+    AGE is deliberately a *trigger*, not a second trajectory score: it selects
+    the most uncertain step for the existing panorama reranker.  This keeps
+    the decision surface auditable and avoids silently changing beam scores.
+    """
+    llm_cfg = llm_cfg or {}
+    age_cfg = age_cfg or {}
+    enabled = bool(age_cfg.get("enabled", False))
+    entropy_source = str(age_cfg.get("entropy_src", "action")).lower()
+    adapter = llm_cfg.get("adapter") if entropy_source == "plan" else None
+    norm_mode = str(age_cfg.get("norm", "minmax")).lower()
+    w_int = float(age_cfg.get("w_int", 1.0))
+    w_ext = float(age_cfg.get("w_ext", 1.0))
+    eps = float(age_cfg.get("eps", 0.0))
+    tau_h = float(age_cfg.get("tau_h", age_cfg.get("gate_tau_h", 0.0)))
+    tau_p = float(age_cfg.get("tau_p", age_cfg.get("gate_tau_p", 0.0)))
+    clip_backend = age_cfg.get("clip_backend")
+    clip_pool = str(age_cfg.get("clip_pool", "max"))
+    clip_topk = max(1, int(age_cfg.get("clip_topk", 1)))
+    clip_views = max(1, int(age_cfg.get("clip_views", 1)))
+
+    for candidate in candidates:
+        records = candidate.step_records
+        if not enabled or not records:
+            candidate.aux.update(
+                {
+                    "age_used": 0,
+                    "age_value": 0.0,
+                    "age_tstar": -1,
+                    "_age_need_probe": 0,
+                    "llm_entropy_src": "action",
+                }
+            )
+            continue
+
+        raw_entropies: List[float] = []
+        plan_texts: List[str] = []
+        source_used = "action"
+        for record in records:
+            action_entropy = float(record.get("entropy", 0.0))
+            raw_entropy = action_entropy
+            plan_text = ""
+            if adapter is not None:
+                try:
+                    observation = adapter.plan(
+                        _age_prompt(record),
+                        topk=max(1, int(llm_cfg.get("topk", 5))),
+                        temperature=float(llm_cfg.get("temperature", 1.0)),
+                    )
+                    proposed_entropy = float(observation.get("entropy", action_entropy))
+                    if math.isfinite(proposed_entropy):
+                        raw_entropy = proposed_entropy
+                        source_used = "plan"
+                    plan_text = str(observation.get("text", ""))
+                except Exception as exc:  # pylint: disable=broad-except
+                    logger.warning("[age] planner unavailable; falling back to action entropy (%s)", exc)
+                    adapter = None
+            record["llm_entropy_raw"] = raw_entropy
+            raw_entropies.append(raw_entropy)
+            plan_texts.append(plan_text)
+
+        norm_entropies = _normalise_age_values(raw_entropies, norm_mode)
+        top1_probs = [min(1.0, max(0.0, float(record.get("p_top1_base", 0.0)))) for record in records]
+        risks = [
+            w_int * entropy + w_ext * (1.0 - probability)
+            for entropy, probability in zip(norm_entropies, top1_probs)
+        ]
+        tstar = int(np.argmax(risks)) if risks else -1
+        entropy_span = max(raw_entropies) - min(raw_entropies) if raw_entropies else 0.0
+        top1_span = max(top1_probs) - min(top1_probs) if top1_probs else 0.0
+        age_value = float(risks[tstar]) if tstar >= 0 else 0.0
+        # The costly visual probe is useful only when at least one uncertainty
+        # signal changes meaningfully across the trajectory.
+        need_probe = int(
+            tstar >= 0
+            and age_value >= eps
+            and (entropy_span >= tau_h or top1_span >= tau_p)
+        )
+
+        for record, entropy_norm, risk in zip(records, norm_entropies, risks):
+            record["llm_entropy_norm"] = float(entropy_norm)
+            record["age_risk"] = float(risk)
+
+        clip_score = 0.0
+        clip_input_available = 0
+        if need_probe and clip_backend is not None:
+            selected = records[tstar]
+            pano_views = selected.get("pano_views")
+            if pano_views is None:
+                pano_views = getattr(selected.get("state"), "pano_views", [])
+            pano_views = list(pano_views or [])[:clip_views]
+            clip_input_available = int(bool(pano_views))
+            try:
+                clip_score = float(
+                    clip_backend.score(
+                        plan_texts[tstar] or _age_prompt(selected),
+                        pano_views,
+                        pool=clip_pool,
+                        topk=clip_topk,
+                        cache_key=str(getattr(selected.get("state"), "viewpoint", tstar)),
+                    )
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.warning("[age] visual score unavailable; retaining language-only trigger (%s)", exc)
+                need_probe = 0
+
+        stats = getattr(clip_backend, "stats", None)
+        candidate.aux.update(
+            {
+                "age_used": int(need_probe),
+                "age_value": age_value,
+                "age_tstar": tstar,
+                "age_h_llm": float(raw_entropies[tstar]) if tstar >= 0 else 0.0,
+                "age_s_clip": clip_score,
+                "_age_need_probe": int(need_probe),
+                "llm_entropy_src": source_used,
+                "llm_entropy_norm": float(norm_entropies[tstar]) if tstar >= 0 else 0.0,
+                "clip_input_available": clip_input_available,
+                "clip_backend": clip_backend.backend_name() if clip_backend is not None else "none",
+                "clip_score_calls": int(getattr(stats, "score_calls", 0)),
+                "clip_cache_hit_img": int(getattr(stats, "cache_hit_img", 0)),
+                "clip_cache_hit_txt": int(getattr(stats, "cache_hit_txt", 0)),
+            }
+        )
+
+
 def _get_node_id(state: Any, meta: Optional[Dict[str, Any]] = None) -> Any:
     if meta:
         for key in ("node_id", "viewpoint", "viewpointId"):
@@ -843,6 +1007,9 @@ def rerank_with_pano(
     candidates: List[Hypothesis],
     cfg: Dict[str, Any],
 ) -> Tuple[Hypothesis, Dict[str, Any], List[Dict[str, Any]]]:
+    age_cfg = cfg.get("age") or {}
+    if age_cfg.get("enabled"):
+        _apply_age_trigger(candidates, cfg.get("llm"), age_cfg)
     conformal_cfg = cfg.get("conformal") or {}
     conf_enabled = bool(conformal_cfg.get("enabled"))
     conf_mode = str(conformal_cfg.get("mode", "calibrate"))
@@ -861,7 +1028,13 @@ def rerank_with_pano(
     start_time = time.perf_counter()
     scored: List[Dict[str, Any]] = []
     for idx, cand in enumerate(candidates):
-        record, worst_idx = _select_worst_step(cand.step_records, cfg.get("worst_mode", "entropy"), cfg.get("worst_mu", 0.0))
+        age_idx = int(cand.aux.get("age_tstar", -1))
+        if cand.aux.get("_age_need_probe") and 0 <= age_idx < len(cand.step_records):
+            record, worst_idx = cand.step_records[age_idx], age_idx
+        else:
+            record, worst_idx = _select_worst_step(
+                cand.step_records, cfg.get("worst_mode", "entropy"), cfg.get("worst_mu", 0.0)
+            )
         pano_diag = _pano_probe_at_step(model, env, record or {}, cfg) if record else None
         use_Hnorm = bool(cfg.get("use_Hnorm"))
         base_top1 = float(record.get("p_top1_base", 0.0)) if record else 0.0
@@ -2188,6 +2361,29 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--rerank_tau_h", type=float, default=0.15, help="Threshold for normalized entropy drop")
     parser.add_argument("--rerank_tau_p", type=float, default=0.1, help="Threshold for top1 probability increase")
     parser.add_argument("--rerank_min_pano_top1", type=float, default=0.0, help="Minimum pano top-1 probability required when --rerank_req_dp is set")
+    # AGE uses an optional shadow planner to choose the trajectory step where
+    # the existing panorama reranker should spend its probe budget.
+    add_bool(parser, "--use_llm_planner", default=False, help="Use a shadow LLM planner for AGE entropy")
+    parser.add_argument("--llm_entropy_src", choices=["action", "plan"], default="action")
+    parser.add_argument("--llm_model", type=str, default="", help="Optional Hugging Face model for the shadow planner")
+    parser.add_argument("--llm_device", type=str, default="cpu")
+    parser.add_argument("--llm_topk", type=int, default=5)
+    parser.add_argument("--llm_temp", type=float, default=1.0)
+    add_bool(parser, "--age_trigger", default=False, help="Use AGE to select the rerank probe step")
+    parser.add_argument("--age_norm", choices=["minmax", "none"], default="minmax")
+    parser.add_argument("--age_w_int", type=float, default=1.0, help="AGE internal-uncertainty weight")
+    parser.add_argument("--age_w_ext", type=float, default=1.0, help="AGE action-confidence weight")
+    parser.add_argument("--age_eps", type=float, default=0.0, help="Minimum AGE risk before probing")
+    parser.add_argument("--age_gate_tau_h", type=float, default=0.0, help="Minimum entropy span for an AGE probe")
+    parser.add_argument("--age_gate_tau_p", type=float, default=0.0, help="Minimum top-1 probability span for an AGE probe")
+    parser.add_argument("--age_clip_backend", choices=["deterministic", "dummy", "openclip", "clip"], default="deterministic")
+    parser.add_argument("--age_clip_model", type=str, default="ViT-B-16")
+    parser.add_argument("--age_clip_pretrained", type=str, default="openai")
+    parser.add_argument("--age_clip_pool", choices=["max", "mean", "topk-mean"], default="max")
+    parser.add_argument("--age_clip_topk", type=int, default=1)
+    parser.add_argument("--age_clip_views", type=int, default=1, help="Reserved maximum number of supplied RGB panorama views")
+    parser.add_argument("--age_device", type=str, default="cpu")
+    add_bool(parser, "--age_force_offline", default=False, help="Force deterministic AGE backends for smoke tests")
     add_bool(parser, "--use_conformal", default=False, help="Enable conformal guard on rerank flips")
     parser.add_argument("--conf_mode", choices=["calibrate", "apply"], default="calibrate", help="Conformal mode (calibrate/apply)")
     parser.add_argument("--conf_metric", choices=["cvar_margin"], default="cvar_margin", help="Metric stored for conformal guard")
@@ -2274,6 +2470,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     adapter = _load_adapter()
     model, env = adapter.build_model_and_env(args)
 
+    if (
+        args.age_trigger
+        and args.age_clip_backend in {"openclip", "clip"}
+        and not callable(getattr(env, "get_pano_rgb_views", None))
+    ):
+        logger.warning(
+            "[age] this environment exposes navigation features but no RGB panorama provider; "
+            "CLIP scores will be marked with clip_input_available=0 and must not be treated as visual grounding."
+        )
+
     score_fn = build_score_fn(
         beta=args.beta,
         lambda_=args.lambda_,
@@ -2340,6 +2546,46 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     payload.get("metric"),
                 )
 
+    llm_cfg: Dict[str, Any] = {
+        "adapter": None,
+        "topk": max(1, int(args.llm_topk)),
+        "temperature": float(args.llm_temp),
+    }
+    if args.use_llm_planner and args.llm_entropy_src == "plan":
+        from adapters.llm_planner_adapter import build_adapter
+
+        llm_cfg["adapter"] = build_adapter(
+            {
+                "model": args.llm_model or None,
+                "device": args.llm_device,
+            }
+        )
+
+    age_cfg: Dict[str, Any] = {
+        "enabled": bool(args.age_trigger),
+        "entropy_src": str(args.llm_entropy_src),
+        "norm": str(args.age_norm),
+        "w_int": float(args.age_w_int),
+        "w_ext": float(args.age_w_ext),
+        "eps": float(args.age_eps),
+        "tau_h": float(args.age_gate_tau_h),
+        "tau_p": float(args.age_gate_tau_p),
+        "clip_backend": None,
+        "clip_pool": str(args.age_clip_pool),
+        "clip_topk": max(1, int(args.age_clip_topk)),
+        "clip_views": max(1, int(args.age_clip_views)),
+    }
+    if age_cfg["enabled"]:
+        from tools.clip_backend import build_backend
+
+        age_cfg["clip_backend"] = build_backend(
+            args.age_clip_backend,
+            force_offline=bool(args.age_force_offline),
+            model_name=args.age_clip_model,
+            pretrained=args.age_clip_pretrained,
+            device=args.age_device,
+        )
+
     rerank_enabled = bool(args.use_traj_rerank)
     rerank_dump_path = args.rerank_dump.strip()
     if rerank_enabled and not rerank_dump_path:
@@ -2366,9 +2612,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "tau_p": float(args.rerank_tau_p),
         "min_pano_top1": float(args.rerank_min_pano_top1),
         "conformal": conformal_cfg,
+        "llm": llm_cfg,
+        "age": age_cfg,
     }
     if rerank_dump_path:
-        os.makedirs(os.path.dirname(rerank_dump_path), exist_ok=True)
+        os.makedirs(os.path.dirname(rerank_dump_path) or ".", exist_ok=True)
         with open(rerank_dump_path, "w", encoding="utf-8") as dump_file:
             dump_file.write("")
 
@@ -2583,6 +2831,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             row["conf_mode"] = hypothesis.aux.get("conf_mode", "")
             row["conf_metric"] = hypothesis.aux.get("conf_metric", "")
             row["conf_pass"] = int(hypothesis.aux.get("conf_pass", 1))
+        if "age_used" in hypothesis.aux:
+            row.update(
+                {
+                    "age_used": int(hypothesis.aux.get("age_used", 0)),
+                    "age_value": float(hypothesis.aux.get("age_value", 0.0)),
+                    "age_tstar": int(hypothesis.aux.get("age_tstar", -1)),
+                    "age_h_llm": float(hypothesis.aux.get("age_h_llm", 0.0)),
+                    "age_s_clip": float(hypothesis.aux.get("age_s_clip", 0.0)),
+                    "clip_backend": hypothesis.aux.get("clip_backend", "none"),
+                    "clip_input_available": int(hypothesis.aux.get("clip_input_available", 0)),
+                    "clip_score_calls": int(hypothesis.aux.get("clip_score_calls", 0)),
+                    "clip_cache_hit_img": int(hypothesis.aux.get("clip_cache_hit_img", 0)),
+                    "clip_cache_hit_txt": int(hypothesis.aux.get("clip_cache_hit_txt", 0)),
+                    "llm_entropy_src": hypothesis.aux.get("llm_entropy_src", "action"),
+                    "llm_entropy_norm": float(hypothesis.aux.get("llm_entropy_norm", 0.0)),
+                }
+            )
         if os.getenv("VLN_DEBUG") and episode_idx < 3:
             print(
                 f"[summary-debug] instr={row['instr_id']} len_before={path_before:.3f}"
@@ -2611,7 +2876,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         rerank_dump_entries = hypothesis.aux.pop("rerank_dump", None)
         if rerank_dump_entries and rerank_cfg.get("dump_path"):
             dump_path = rerank_cfg["dump_path"]
-            os.makedirs(os.path.dirname(dump_path), exist_ok=True)
+            os.makedirs(os.path.dirname(dump_path) or ".", exist_ok=True)
             with open(dump_path, "a", encoding="utf-8") as dump_file:
                 for entry in rerank_dump_entries:
                     payload = dict(entry)
@@ -2761,6 +3026,21 @@ def _log_results(rows: List[Dict[str, Any]], csv_path: str) -> None:
             "debug_stop_disabled",
             "debug_pose_mismatch",
             "debug_rng_mismatch",
+        ])
+    if any("age_used" in row for row in rows):
+        fieldnames.extend([
+            "age_used",
+            "age_value",
+            "age_tstar",
+            "age_h_llm",
+            "age_s_clip",
+            "clip_backend",
+            "clip_input_available",
+            "clip_score_calls",
+            "clip_cache_hit_img",
+            "clip_cache_hit_txt",
+            "llm_entropy_src",
+            "llm_entropy_norm",
         ])
     if any("rerank_used" in row for row in rows):
         fieldnames.extend([
